@@ -5,7 +5,9 @@
 package main
 
 import (
+	"os"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 	"unicode/utf16"
@@ -151,7 +153,7 @@ func waitModifiersReleased() {
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		down := false
-		for _, vk := range []uintptr{vkControl, vkMenu, vkShift, vkLWin, vkRWin, vkSpace} {
+		for _, vk := range []uintptr{vkControl, vkMenu, vkShift, vkLWin, vkRWin, uintptr(hotkeyVK)} {
 			if s, _, _ := pGetAsyncKeyState.Call(vk); s&0x8000 != 0 {
 				down = true
 			}
@@ -259,6 +261,91 @@ func swapSelection() {
 	}
 }
 
+type hotkey struct {
+	mods uint
+	vk   uint
+	name string
+}
+
+var (
+	hotkeyVK   uint
+	hotkeyName string
+)
+
+// Tried in order. A -hotkey flag (e.g. ctrl+alt+j) is tried first.
+var defaultHotkeys = []hotkey{
+	{modControl | modAlt, vkSpace, "Ctrl+Alt+Space"},
+	{modControl | modAlt, 'K', "Ctrl+Alt+K"},
+	{modControl | modAlt, 'H', "Ctrl+Alt+H"},
+	{modControl | modAlt | 0x4, 'K', "Ctrl+Alt+Shift+K"},
+}
+
+func parseHotkey(s string) (hotkey, bool) {
+	h := hotkey{}
+	var names []string
+	for _, part := range strings.Split(strings.ToLower(s), "+") {
+		switch part = strings.TrimSpace(part); part {
+		case "ctrl", "control":
+			h.mods |= modControl
+			names = append(names, "Ctrl")
+		case "alt":
+			h.mods |= modAlt
+			names = append(names, "Alt")
+		case "shift":
+			h.mods |= 0x4
+			names = append(names, "Shift")
+		case "win":
+			h.mods |= 0x8
+			names = append(names, "Win")
+		case "space":
+			h.vk = vkSpace
+			names = append(names, "Space")
+		default:
+			if len(part) == 1 && (part[0] >= 'a' && part[0] <= 'z' || part[0] >= '0' && part[0] <= '9') {
+				h.vk = uint(strings.ToUpper(part)[0])
+				names = append(names, strings.ToUpper(part))
+			} else {
+				return h, false
+			}
+		}
+	}
+	h.name = strings.Join(names, "+")
+	return h, h.vk != 0 && h.mods != 0
+}
+
+func candidates() []hotkey {
+	list := defaultHotkeys
+	for i, a := range os.Args {
+		if (a == "-hotkey" || a == "--hotkey") && i+1 < len(os.Args) {
+			if h, ok := parseHotkey(os.Args[i+1]); ok {
+				list = append([]hotkey{h}, list...)
+			}
+		}
+	}
+	return list
+}
+
+func candidateNames() (n []string) {
+	for _, h := range candidates() {
+		n = append(n, h.name)
+	}
+	return
+}
+
+func registerHotkey(hwnd uintptr) bool {
+	for _, h := range candidates() {
+		if r, _, _ := pRegisterHotKey.Call(hwnd, 1, uintptr(h.mods|modNoRepeat), uintptr(h.vk)); r != 0 {
+			hotkeyVK, hotkeyName = h.vk, h.name
+			return true
+		}
+	}
+	return false
+}
+
+func fail(text string) {
+	pMessageBox.Call(0, uintptr(unsafe.Pointer(utf16Ptr(text))), uintptr(unsafe.Pointer(utf16Ptr("KeyboardSwap"))), 0x10)
+}
+
 func wndProc(hwnd, m, wp, lp uintptr) uintptr {
 	switch uint32(m) {
 	case wmHotkey:
@@ -267,7 +354,7 @@ func wndProc(hwnd, m, wp, lp uintptr) uintptr {
 	case wmTray:
 		if uint32(lp) == wmRButtonUp || uint32(lp) == wmLButtonUp {
 			menu, _, _ := pCreatePopupMenu.Call()
-			pAppendMenu.Call(menu, 0x1|0x2, 0, uintptr(unsafe.Pointer(utf16Ptr("Ctrl+Alt+Space: swap selection"))))
+			pAppendMenu.Call(menu, 0x1|0x2, 0, uintptr(unsafe.Pointer(utf16Ptr(hotkeyName+": swap selection"))))
 			pAppendMenu.Call(menu, 0, idExit, uintptr(unsafe.Pointer(utf16Ptr("Exit"))))
 			var pt point
 			pGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
@@ -291,6 +378,14 @@ func wndProc(hwnd, m, wp, lp uintptr) uintptr {
 func main() {
 	runtime.LockOSThread()
 
+	pCreateMutex := kernel32.NewProc("CreateMutexW")
+	pGetLastError := kernel32.NewProc("GetLastError")
+	pCreateMutex.Call(0, 0, uintptr(unsafe.Pointer(utf16Ptr("KeyboardSwapSingleInstance"))))
+	if e, _, _ := pGetLastError.Call(); e == 183 { // ERROR_ALREADY_EXISTS
+		fail("KeyboardSwap is already running (check the system tray).")
+		return
+	}
+
 	hInst, _, _ := pGetModuleHandle.Call(0)
 	className := utf16Ptr("KeyboardSwapWnd")
 	icon, _, _ := pLoadIcon.Call(0, 32512) // IDI_APPLICATION
@@ -307,15 +402,19 @@ func main() {
 	hwnd, _, _ := pCreateWindowEx.Call(0, uintptr(unsafe.Pointer(className)),
 		uintptr(unsafe.Pointer(utf16Ptr("KeyboardSwap"))), 0, 0, 0, 0, 0, 0, 0, hInst, 0)
 
-	if r, _, _ := pRegisterHotKey.Call(hwnd, 1, modControl|modAlt|modNoRepeat, vkSpace); r == 0 {
-		pMessageBox.Call(0, uintptr(unsafe.Pointer(utf16Ptr("Could not register Ctrl+Alt+Space. Is KeyboardSwap already running?"))),
-			uintptr(unsafe.Pointer(utf16Ptr("KeyboardSwap"))), 0x10)
+	if hwnd == 0 {
+		fail("Could not create the hidden window.")
+		return
+	}
+	if !registerHotkey(hwnd) {
+		fail("Could not register any hotkey (tried " + strings.Join(candidateNames(), ", ") + ").\n\n" +
+			"Another program is using them. Start with a custom one, e.g.:\nKeyboardSwap.exe -hotkey ctrl+alt+j")
 		return
 	}
 
 	nid := notifyIconData{Hwnd: hwnd, ID: 1, Flags: nifMessage | nifIcon | nifTip, CallbackMessage: wmTray, Icon: icon}
 	nid.Size = uint32(unsafe.Sizeof(nid))
-	copy(nid.Tip[:], utf16.Encode([]rune("KeyboardSwap - Ctrl+Alt+Space")))
+	copy(nid.Tip[:], utf16.Encode([]rune("KeyboardSwap - "+hotkeyName)))
 	pShellNotifyIcon.Call(nimAdd, uintptr(unsafe.Pointer(&nid)))
 	defer pShellNotifyIcon.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
 
